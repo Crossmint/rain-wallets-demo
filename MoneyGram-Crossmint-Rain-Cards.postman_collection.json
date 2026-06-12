@@ -1,0 +1,527 @@
+{
+  "info": {
+    "_postman_id": "7c2f1a9e-4b3d-4e8a-9c5f-2d6e8b1a0f47",
+    "name": "MoneyGram<>Crossmint Rain Cards",
+    "description": "End-to-end flow for the Rain card integration on Crossmint Stellar smart wallets (2025-06-09 API), using an external-wallet admin signer.\n\nRUN ORDER\n1. Setup: Create Wallet -> Register Rain Provider\n2. Card + Topup Signer: Add Card -> Approve Topup Signer -> Get Transaction (poll until success)\n3. Verify + Manage: Get Card / List Cards / Wallet USDC Balance / Delete Card\n\nVARIABLES TO FILL (collection variables, all blank by default - no secrets in this file)\n- X-API-KEY: your Crossmint server-side API key (sk_staging_... for staging)\n- SIGNER_SEED: the Stellar secret seed (S...) of your admin signer. Scripts auto-derive adminSignerWalletAddress from it and auto-sign approval messages. If your key lives in an HSM/Fireblocks instead, leave it blank and produce the signature out-of-band (see Approve request description).\n- rainApiKey, rainCardId, rainUserId: from your Rain dashboard/API.\n\nWHO SIGNS APPROVALS - SIGNER TYPES CHEAT SHEET\n- external-wallet (this collection): YOUR SERVER holds the ed25519 key. Sign the approval message server-side and POST it to the approvals endpoint. Fully scriptable, which is why Postman can run the whole flow.\n- email / phone signers (user wallets): the key is custodial in Crossmint's TEE and gated by the END USER's OTP auth. The user approves inside your app through the Crossmint SDK (authenticated user session required). Your server cannot produce this signature, so this flow is NOT reproducible in Postman.\n- device / passkey signers (user wallets): a P-256 key on the user's device (secure enclave / WebAuthn). The user signs on-device via the SDK - either the SDK approves directly, or your app collects the signature (format { r, s }; passkey additionally requires WebAuthn metadata) and your backend submits it to the approvals endpoint later. Also NOT reproducible in Postman.\n- api-key / server signers: custodial - Crossmint signs automatically and these never appear in approvals.pending.\n\nWHAT GETS SIGNED\napprovals.pending[0].message is the base64-encoded 32-byte hash of the Soroban authorization entry preimage. To approve with an external-wallet signer: base64-DECODE the message, ed25519-sign the raw 32 bytes, base64-ENCODE the 64-byte signature, and submit it as the approvals[].signature string.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "1. Setup",
+      "item": [
+        {
+          "name": "Create Wallet (external-wallet admin signer)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "const stellarSdk = pm.require(\"npm:@stellar/stellar-sdk@14.2.0\");",
+                  "",
+                  "// Derive the admin signer public key from SIGNER_SEED so it never has to be pasted by hand.",
+                  "const seed = pm.collectionVariables.get(\"SIGNER_SEED\");",
+                  "if (seed) {",
+                  "  const keypair = stellarSdk.Keypair.fromSecret(seed);",
+                  "  pm.collectionVariables.set(\"adminSignerWalletAddress\", keypair.publicKey());",
+                  "  console.log(\"adminSignerWalletAddress = \" + keypair.publicKey());",
+                  "} else if (!pm.collectionVariables.get(\"adminSignerWalletAddress\")) {",
+                  "  console.warn(\"Set SIGNER_SEED (S...) or adminSignerWalletAddress (G...) before running.\");",
+                  "}"
+                ],
+                "type": "text/javascript",
+                "packages": {
+                  "npm:@stellar/stellar-sdk@14.2.0": {
+                    "id": "npm:@stellar/stellar-sdk@14.2.0"
+                  }
+                }
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const response = pm.response.json();",
+                  "pm.globals.set(\"walletAddress\", response.address);",
+                  "console.log(\"walletAddress = \" + response.address);"
+                ],
+                "type": "text/javascript",
+                "packages": {}
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"chainType\": \"stellar\",\n    \"type\": \"smart\",\n    \"config\": {\n        \"adminSigner\": {\n            \"type\": \"external-wallet\",\n            \"address\": \"{{adminSignerWalletAddress}}\"\n        }\n    }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets"
+              ]
+            },
+            "description": "Creates a Stellar smart wallet whose admin signer is YOUR external wallet (G-address). This admin signer is the one that later approves the card topup-signer registration.\n\nThe pre-request script derives adminSignerWalletAddress from SIGNER_SEED automatically. The test script saves the new wallet address to the walletAddress global."
+          },
+          "response": []
+        },
+        {
+          "name": "Register Rain Provider (one-time per project)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"provider\": {\n        \"type\": \"rain\",\n        \"apiKey\": \"{{rainApiKey}}\"\n    }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets/card-providers",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets",
+                "card-providers"
+              ]
+            },
+            "description": "Registers your Rain API key with your Crossmint project. Run once per project (per environment).\n\n- The body REQUIRES the wrapping `provider` key. Sending `{ \"type\": \"rain\", \"apiKey\": \"...\" }` without it returns: `provider: Invalid input: expected object, received undefined`.\n- Success = HTTP 204 (empty body).\n- The Rain API key is stored server-side: later cards calls do NOT need any Rain `Api-Key` header.\n- To rotate the key later: PATCH /api/2025-06-09/wallets/card-providers/rain with the same body shape. To remove: DELETE /api/2025-06-09/wallets/card-providers/rain (only allowed when no wallets still have cards)."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "2. Card + Topup Signer",
+      "item": [
+        {
+          "name": "Add Card (returns approval message, auto-signs)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const stellarSdk = pm.require(\"npm:@stellar/stellar-sdk@14.2.0\");",
+                  "",
+                  "const response = pm.response.json();",
+                  "pm.globals.set(\"crossmintCardId\", response.id);",
+                  "",
+                  "const topupSigner = response.provider.autoTopupConfig.topupSigner;",
+                  "const tx = topupSigner.transaction;",
+                  "pm.globals.set(\"topupTransactionId\", tx.id);",
+                  "console.log(\"crossmintCardId = \" + response.id);",
+                  "console.log(\"topupTransactionId = \" + tx.id + \" (status: \" + tx.status + \")\");",
+                  "",
+                  "const pending = (tx.approvals && tx.approvals.pending) || [];",
+                  "if (pending.length === 0) {",
+                  "  console.log(\"No pending approvals. autoTopupConfig.status = \" + response.provider.autoTopupConfig.status);",
+                  "} else {",
+                  "  const message = pending[0].message;",
+                  "  pm.globals.set(\"message\", message);",
+                  "  console.log(\"approval message (base64 preimage hash) = \" + message);",
+                  "",
+                  "  const seed = pm.collectionVariables.get(\"SIGNER_SEED\");",
+                  "  if (seed) {",
+                  "    const keypair = stellarSdk.Keypair.fromSecret(seed);",
+                  "    const signature = keypair",
+                  "      .sign(Buffer.from(message, \"base64\"))",
+                  "      .toString(\"base64\");",
+                  "    pm.globals.set(\"signature\", signature);",
+                  "    console.log(\"signature set. Run 'Approve Topup Signer' next.\");",
+                  "  } else {",
+                  "    console.warn(\"SIGNER_SEED not set: ed25519-sign the base64-DECODED message bytes with your admin key, base64-encode the 64-byte signature, and set the 'signature' global manually.\");",
+                  "  }",
+                  "}"
+                ],
+                "type": "text/javascript",
+                "packages": {
+                  "npm:@stellar/stellar-sdk@14.2.0": {
+                    "id": "npm:@stellar/stellar-sdk@14.2.0"
+                  }
+                }
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"provider\": {\n        \"type\": \"rain\",\n        \"cardId\": \"{{rainCardId}}\",\n        \"userId\": \"{{rainUserId}}\",\n        \"autoTopupConfig\": {\n            \"maxAmount\": \"100\",\n            \"currency\": \"usdc\",\n            \"interval\": \"daily\"\n        }\n    }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets/{{walletAddress}}/cards",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets",
+                "{{walletAddress}}",
+                "cards"
+              ]
+            },
+            "description": "Registers a Rain card on the wallet and creates the on-chain transaction that adds a scoped topup signer (scope: transfer stellar:usdc to the card's Rain collateral address, limited to maxAmount per interval).\n\nBody rules:\n- The wrapping `provider` key is required.\n- maxAmount: decimal string (e.g. \"100\" or \"10.50\").\n- currency: only \"usdc\". interval: only \"daily\".\n- No Rain Api-Key header needed - it was stored at provider registration.\n\nResponse: the approval your admin signer must produce is at `provider.autoTopupConfig.topupSigner.transaction.approvals.pending[0].message`. The test script extracts it, signs it with SIGNER_SEED (ed25519 over the base64-decoded bytes) and stores `signature`, `topupTransactionId`, `crossmintCardId` globals.\n\nKnown issue (fix rolling out): re-adding a card to a wallet that previously registered the same topup signer can return a 500 (\"Card was not persisted\"). Workaround until the fix ships: use a fresh card + user."
+          },
+          "response": []
+        },
+        {
+          "name": "Approve Topup Signer (admin signs)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "try {",
+                  "  const response = pm.response.json();",
+                  "  console.log(\"transaction status: \" + response.status + \" - poll 'Get Transaction' until success\");",
+                  "} catch (e) { /* empty body is fine */ }"
+                ],
+                "type": "text/javascript",
+                "packages": {}
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"approvals\": [\n        {\n            \"signer\": \"external-wallet:{{adminSignerWalletAddress}}\",\n            \"signature\": \"{{signature}}\"\n        }\n    ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets/{{walletAddress}}/transactions/{{topupTransactionId}}/approvals",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets",
+                "{{walletAddress}}",
+                "transactions",
+                "{{topupTransactionId}}",
+                "approvals"
+              ]
+            },
+            "description": "Submits the admin signer's approval. FIELD MAPPING:\n- approvals[].signer: the signer locator. For an external wallet: `external-wallet:<G-address>` (the prefix is optional - a bare G-address is accepted and normalized).\n- approvals[].signature: base64 of the 64-byte ed25519 signature over the base64-DECODED `message` bytes (the message is the base64-encoded 32-byte Soroban authorization preimage hash).\n\nWho signs depends on the wallet's signer type:\n- external-wallet: your server (this request).\n- email/phone signers: the END USER via the Crossmint SDK after OTP auth - your server cannot produce this signature.\n- device/passkey signers: the END USER on-device (P-256, `{ r, s }` signature; passkey also needs WebAuthn metadata) - via the SDK, or SDK signMessage + your backend submits to this endpoint.\n\nAfter the transaction reaches `success` on-chain, autoTopupConfig.status flips to `enabled` and subsequent auto-topups run with NO further signatures (the topup signer is scoped + spend-limited)."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Transaction (poll status)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const response = pm.response.json();",
+                  "console.log(\"status: \" + response.status);"
+                ],
+                "type": "text/javascript",
+                "packages": {}
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets/{{walletAddress}}/transactions/{{topupTransactionId}}",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets",
+                "{{walletAddress}}",
+                "transactions",
+                "{{topupTransactionId}}"
+              ]
+            },
+            "description": "Transaction lifecycle: `awaiting-approval` -> `pending` (submitted on-chain) -> `success` | `failed`. Poll until `success`, then check the card with 'Get Card' - autoTopupConfig.status should be `enabled`."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "3. Verify + Manage",
+      "item": [
+        {
+          "name": "Get Card",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets/{{walletAddress}}/cards/{{crossmintCardId}}",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets",
+                "{{walletAddress}}",
+                "cards",
+                "{{crossmintCardId}}"
+              ]
+            },
+            "description": "cardLocator accepts the Crossmint card UUID (saved by 'Add Card') or `rain:<providerCardId>`. After the approval transaction succeeds, `provider.autoTopupConfig.status` = `enabled`."
+          },
+          "response": []
+        },
+        {
+          "name": "List Cards",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets/{{walletAddress}}/cards?page=1&perPage=20",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets",
+                "{{walletAddress}}",
+                "cards"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "perPage",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "Paginated list of cards on the wallet. perPage max 100."
+          },
+          "response": []
+        },
+        {
+          "name": "Wallet USDC Balance",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets/{{walletAddress}}/balances?tokens=usdc",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets",
+                "{{walletAddress}}",
+                "balances"
+              ],
+              "query": [
+                {
+                  "key": "tokens",
+                  "value": "usdc"
+                }
+              ]
+            },
+            "description": "Auto-topups move USDC from this wallet to the card's Rain collateral address - the wallet needs a funded USDC balance for topups to execute."
+          },
+          "response": []
+        },
+        {
+          "name": "Delete Card",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "try {",
+                  "  const response = pm.response.json();",
+                  "  if (response && response.pendingTransaction && response.pendingTransaction.id) {",
+                  "    pm.globals.set(\"topupTransactionId\", response.pendingTransaction.id);",
+                  "    console.log(\"Remove-signer transaction also needs admin approval: \" + response.pendingTransaction.id);",
+                  "    console.log(\"Sign its approvals.pending[0].message the same way, then POST the approvals endpoint.\");",
+                  "  }",
+                  "} catch (e) { /* empty body is fine */ }"
+                ],
+                "type": "text/javascript",
+                "packages": {}
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "X-API-KEY",
+                "value": "{{X-API-KEY}}",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{URL}}/api/2025-06-09/wallets/{{walletAddress}}/cards/{{crossmintCardId}}",
+              "host": [
+                "{{URL}}"
+              ],
+              "path": [
+                "api",
+                "2025-06-09",
+                "wallets",
+                "{{walletAddress}}",
+                "cards",
+                "{{crossmintCardId}}"
+              ]
+            },
+            "description": "Removes the card. If the wallet's topup signer has to be removed on-chain, the response includes `pendingTransaction` - that remove-signer transaction needs the same admin approval flow (sign message -> POST approvals)."
+          },
+          "response": []
+        }
+      ]
+    }
+  ],
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      {
+        "key": "value",
+        "value": "{{X-API-KEY}}",
+        "type": "string"
+      },
+      {
+        "key": "key",
+        "value": "X-API-KEY",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "URL",
+      "value": "https://staging.crossmint.com"
+    },
+    {
+      "key": "X-API-KEY",
+      "value": ""
+    },
+    {
+      "key": "SIGNER_SEED",
+      "value": ""
+    },
+    {
+      "key": "adminSignerWalletAddress",
+      "value": ""
+    },
+    {
+      "key": "rainApiKey",
+      "value": ""
+    },
+    {
+      "key": "rainCardId",
+      "value": ""
+    },
+    {
+      "key": "rainUserId",
+      "value": ""
+    }
+  ]
+}
